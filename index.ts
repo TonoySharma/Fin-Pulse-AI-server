@@ -1,11 +1,19 @@
-import express, { Request, Response } from 'express';
+import express, { NextFunction, Request, Response } from 'express';
 import dotenv from 'dotenv';
 import cors from 'cors';
 import { MongoClient, ObjectId } from 'mongodb';
+import { createRemoteJWKSet, jwtVerify } from 'jose-cjs';
+import Groq from 'groq-sdk';
 
+interface ChatMessage {
+  role: 'user' | 'model' | 'assistant';
+  content: string;
+}
 
 dotenv.config();
-
+const groq = new Groq({
+  apiKey: process.env.GROQ_API_KEY,
+});
 const app = express();
 const client = new MongoClient(process.env.MONGODB_URI as string);
 
@@ -17,6 +25,38 @@ app.get('/', (req: Request, res: Response) => {
 });
 
 
+const JWKS = createRemoteJWKSet(new URL(`${process.env.BETTER_AUTH_URL}/api/auth/jwks`));
+
+const verifyToken = async (req: Request, res: Response, next: NextFunction) => {
+  const authHeader = req.headers.authorization;
+
+  if (!authHeader || !authHeader.startsWith("Bearer")) {
+    return res.status(401).json({
+      success: false,
+      message: "Unauthorized",
+    });
+  }
+
+  const token = authHeader.split(" ")[1];
+
+  if (!token) {
+    return res.status(401).json({
+      message: "Unauthorized",
+    });
+  }
+  try {
+    const { payload } = await jwtVerify(token, JWKS);
+    // console.log(payload, 'payload');
+    next();
+  } catch (error) {
+    return res.status(401).json({
+      success: false,
+      message: "Invalid token",
+    });
+  }
+};
+
+
 let isConnected = false;
 
 async function connectToMongoDB() {
@@ -25,6 +65,9 @@ async function connectToMongoDB() {
   try {
     const db = client.db("Fin-Agent");
     const featuresCollection = db.collection("all-features");
+    const chatCollection = db.collection("chat-history");
+
+
 
     //1 all features API
     app.post("/api/all-features", async (req: Request, res: Response) => {
@@ -194,7 +237,7 @@ async function connectToMongoDB() {
     });
 
     // Add feature API
-    app.post("/api/add-features", async (req: Request, res: Response) => {
+    app.post("/api/add-features", verifyToken, async (req: Request, res: Response) => {
       try {
         const feature = req.body;
 
@@ -218,6 +261,102 @@ async function connectToMongoDB() {
       }
     });
 
+    // ai chat api
+    app.post("/api/chat", async (req: Request, res: Response): Promise<any> => {
+      try {
+        const { message, history = [], userId = "guest" } = req.body;
+
+        if (!message?.trim()) {
+          return res.status(400).json({
+            success: false,
+            message: "Message is required",
+          });
+        }
+
+        // Fetch AI tools/features from MongoDB
+        const features = await featuresCollection.find().limit(5).toArray();
+
+        const context = features
+          .map(
+            (item) => `
+Title: ${item.title}
+Category: ${item.category}
+Description: ${item.description || item.shortDescription || "N/A"}
+------------------------
+`
+          )
+          .join("\n");
+
+        // Format previous conversation
+        const messagesForGroq: any[] = [
+          {
+            role: "system",
+            content: `You are FinPulse AI Assistant.
+
+You help users discover AI tools.
+
+Available AI Tools:
+
+${context}
+
+Rules:
+- Answer politely.
+- Recommend tools from the available list whenever possible.
+- If the answer is not available in the database, use your general AI knowledge.
+- Keep answers short and helpful.`,
+          },
+        ];
+
+        // Previous history
+        history.slice(-10).forEach((msg: ChatMessage) => {
+          messagesForGroq.push({
+            role: msg.role === "assistant" ? "assistant" : "user",
+            content: msg.content,
+          });
+        });
+
+        // Current message
+        messagesForGroq.push({
+          role: "user",
+          content: message,
+        });
+
+        // Generate AI response
+        const completion = await groq.chat.completions.create({
+          model: "llama-3.3-70b-versatile",
+          messages: messagesForGroq,
+          temperature: 0.7,
+          max_tokens: 500,
+        });
+
+        const reply =
+          completion.choices[0]?.message?.content ||
+          "Sorry, I couldn't generate a response.";
+
+        console.log("Groq Reply:", reply);
+
+        // Save chat
+        await chatCollection.insertOne({
+          userId,
+          userMessage: message,
+          aiReply: reply,
+          createdAt: new Date(),
+        });
+
+        return res.status(200).json({
+          success: true,
+          reply,
+        });
+      } catch (error: any) {
+        console.error("AI Chat Route Error:", error);
+
+        return res.status(500).json({
+          success: false,
+          message: "AI response failed",
+          error: error.message,
+        });
+      }
+    });
 
 
 
@@ -225,11 +364,7 @@ async function connectToMongoDB() {
 
 
 
-
-
-
-
-    // await client.connect();
+    await client.connect();
     isConnected = true;
     console.log("You successfully connected to MongoDB!");
   } catch (err) {
@@ -237,9 +372,6 @@ async function connectToMongoDB() {
     throw err;
   }
 }
-
-
-
 
 if (process.env.NODE_ENV !== "production") {
   const PORT = process.env.PORT;
@@ -249,6 +381,5 @@ if (process.env.NODE_ENV !== "production") {
     await connectToMongoDB();
   });
 }
-
 
 export default app;
